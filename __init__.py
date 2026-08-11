@@ -205,16 +205,20 @@ class RAPppModel:
             indices = rng.choice(available, size=count, replace=count > available)
             relaxed = relaxed[indices]
 
-        return self._transformer.inverse_transform(self._as_dataset(relaxed, self._transformer, self._domain))
+        return self._transformer.inverse_transform(
+            self._as_dataset(relaxed, self._transformer, self._domain, rng)
+        )
 
     @staticmethod
-    def _as_dataset(relaxed: np.ndarray, transformer: Transformer, domain: Any) -> Dataset:
+    def _as_dataset(
+        relaxed: np.ndarray, transformer: Transformer, domain: Any, rng: np.random.Generator
+    ) -> Dataset:
         """Collapse the relaxed one-hot encodings of categorical columns back to categories.
 
         ``inverse_transform`` expects one column per original column: a normalised value for a
         continuous column and a category index for a categorical one. The relaxed dataset instead
         has one column per continuous column and ``size`` columns per categorical one, so the
-        categorical encodings are read back with an argmax.
+        categorical encodings are read back by *sampling* each row's block.
         """
         columns: list[np.ndarray] = []
         names: list[str] = []
@@ -226,8 +230,13 @@ class RAPppModel:
                 offset += 1
             else:
                 size = info["size"]
-                block = relaxed[:, offset : offset + size]
-                columns.append(np.argmax(block, axis=1).astype(np.int64).reshape(-1, 1))
+                block = np.clip(relaxed[:, offset : offset + size].astype(np.float64), 0.0, None)
+                totals = block.sum(axis=1, keepdims=True)
+                # A degenerate all-zero row falls back to argmax (arbitrary but valid)
+                probabilities = np.divide(block, totals, out=np.zeros_like(block), where=totals > 0)
+                drawn = (rng.random((block.shape[0], 1)) > probabilities.cumsum(axis=1)).sum(axis=1)
+                drawn = np.where(totals.reshape(-1) > 0, drawn, np.argmax(block, axis=1))
+                columns.append(np.clip(drawn, 0, size - 1).astype(np.int64).reshape(-1, 1))
                 offset += size
 
         frame = pd.DataFrame(np.hstack(columns), columns=names)
