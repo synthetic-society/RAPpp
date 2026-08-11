@@ -156,6 +156,8 @@ class RAPppModel:
         unknown = [name for name in targets if name not in categorical]
         if unknown:
             raise ValueError(f"target_columns must be categorical columns, got {unknown}")
+        # Use 'or None' to ensure that RAP++ actually fits continuous columns
+        targets = targets or None
 
         transformer = Transformer(categorical, continuous, bin_size=None, normalize=True)
         transformer.fit(data)
