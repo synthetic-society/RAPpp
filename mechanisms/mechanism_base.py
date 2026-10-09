@@ -51,15 +51,16 @@ class BaseMechanism(metaclass=ABCMeta):
     def get_dprime(self):
         return self.D_prime
 
-    def train(self, epsilon, seed, debug_fn=None):
+    # PATCH: delta is a parameter; upstream fixes it at 1/n^2
+    def train(self, epsilon, seed, debug_fn=None, delta=None):
         if self.dataset is None or self.statistics is None:
             raise Exception("Error must call initialize()")
 
-        self._train(self.args_list, self.num_generated_points, epsilon, seed, debug_fn)
+        self._train(self.args_list, self.num_generated_points, epsilon, seed, debug_fn, delta)
 
     @abstractmethod
     def _train(
-        self, args: list, num_generated_points: int, epsilon: float, seed: int, debug_fn
+        self, args: list, num_generated_points: int, epsilon: float, seed: int, debug_fn, delta
     ):
         pass
 

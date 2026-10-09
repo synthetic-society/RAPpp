@@ -200,11 +200,12 @@ class RAPpp(BaseMechanism):
             print(f"self.TOP_q[{k}]={self.TOP_q[k]}")
 
     def _train(
-        self, args: list, num_generated_points: int, epsilon, seed, debug_fn=None
+        self, args: list, num_generated_points: int, epsilon, seed, debug_fn=None, delta=None
     ):
         logtime = LogTime()
         data_dimension = sum(self.domain.shape)
-        delta = 1 / self.num_points**2
+        # PATCH: delta is a parameter, upstream's 1/n^2 the fallback
+        delta = 1 / self.num_points**2 if delta is None else delta
 
         key = random.PRNGKey(seed)
         init_key = key.copy()
@@ -231,6 +232,7 @@ class RAPpp(BaseMechanism):
         epoch_type = np.random.permutation(epoch_type)
 
         rho_total = privacy_util.get_zcdp_parameter(epsilon, delta)
+        self.delta, self.rho = delta, rho_total  # PATCH: kept for the run profile
 
         rho_per_select_epoch = {}
 

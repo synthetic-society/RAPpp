@@ -107,9 +107,8 @@ class RAPppModel:
 
     Privacy
     -------
-    ``epsilon`` is the total budget. RAP++ converts it to zCDP internally with
-    ``delta = 1 / n**2`` for ``n`` training rows, which is the reference implementation's choice
-    and is *not* configurable upstream, so a run reports ``(epsilon, 1 / n**2)``.
+    ``(epsilon, delta)`` is the total budget, converted to zCDP by RAP++'s Proposition 1.3
+    conversion. Without ``delta`` the reference implementation's ``1 / n**2`` is used.
     """
 
     def __init__(
@@ -146,6 +145,7 @@ class RAPppModel:
         """Fit RAP++ on a the provided tabular dataset ``data``."""
         self.epsilon = float(kwargs.pop("epsilon", self.epsilon))
         self.seed = int(kwargs.pop("seed", self.seed))
+        delta = kwargs.pop("delta", None)
         if kwargs:
             raise TypeError(f"Unexpected fit arguments: {sorted(kwargs)}")
 
@@ -183,8 +183,9 @@ class RAPppModel:
             points,
         )
         mechanism.initialize(dataset, self.seed)
-        mechanism.train(epsilon=self.epsilon, seed=self.seed)
+        mechanism.train(epsilon=self.epsilon, seed=self.seed, delta=delta)
 
+        self.run_info = {"delta": mechanism.delta, "cdp_rho": mechanism.rho}
         self._mechanism = mechanism
         self._transformer = transformer
         self._domain = dataset.domain
