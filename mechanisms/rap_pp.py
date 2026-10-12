@@ -263,22 +263,20 @@ class RAPpp(BaseMechanism):
             rho_RNM = (1 / 2) * rho_per_select_epoch[K]
             rho_GaussianMech = (1 / 2) * rho_per_select_epoch[K]
             module_sensitivity = self.STAT[K].stat.get_sensitivity()
-            sensitivity = module_sensitivity * np.sqrt(top_q) / self.num_points  #
+            # PATCH: replacing one row changes an L1 error score by at most 2/n
+            selection_sensitivity = 2 * np.sqrt(top_q) / self.num_points
 
             true_statistics_temp = self.STAT[K].true_D_stats
 
             # Compute sync statistics for the k-th query class
             sync_statistics_temp = self.STAT[K].compute_all_true_stats(D_prime)
 
-            # Handle empty statistics arrays (can happen when no valid queries)
-            if true_statistics_temp.size == 0 or sync_statistics_temp.size == 0:
-                l_inf_error = 0.0
-                query_errors = np.array([0.0])
-            else:
-                l_inf_error = np.max(np.abs(true_statistics_temp - sync_statistics_temp))
-                query_errors = np.linalg.norm(
-                    true_statistics_temp - sync_statistics_temp, ord=1, axis=1
-                )
+            l_inf_error = np.max(np.abs(true_statistics_temp - sync_statistics_temp))
+
+            # RNM:
+            query_errors = np.linalg.norm(
+                true_statistics_temp - sync_statistics_temp, ord=1, axis=1
+            )
 
             bias = self.STAT[K].stat.marginal_size / self.num_points
             query_errors_penalty = query_errors - bias
@@ -288,16 +286,13 @@ class RAPpp(BaseMechanism):
                 # Do not resample these
                 top_q,
                 query_select_budget=rho_RNM,
-                sensitivity=sensitivity,
+                sensitivity=selection_sensitivity,
             )
 
             # Save selected queries
             epoch_max_error = 0
             for sele_id in selected_indices:
                 sele_id = int(sele_id)
-                # Skip if sele_id is out of bounds for query_errors
-                if sele_id < 0 or sele_id >= query_errors.size:
-                    continue
                 if K == 0:
                     mar_size = self.STAT[K].stat.marginal_size[sele_id]
                     print(
@@ -305,7 +300,7 @@ class RAPpp(BaseMechanism):
                         f"query_errors = {query_errors[sele_id]:.4f}, "
                         # f'query_errors_inf = {query_errors_inf[sele_id]:.4f}'
                     )
-                epoch_max_error = max(epoch_max_error, float(query_errors[sele_id]))
+                epoch_max_error = max(epoch_max_error, query_errors[sele_id])
                 QUERY_HISTORY[K].append(sele_id)
 
             # Get true stats from the k-th statistic class
@@ -323,20 +318,19 @@ class RAPpp(BaseMechanism):
             )
 
             # Get the set of true statistics for this epoch and add noise.
-            # Handle empty QUERY_HISTORY (can happen when no queries selected)
-            if len(QUERY_HISTORY[K]) == 0:
-                # Create a dummy statistics array to maintain flow
-                selected_true_statistics = jnp.zeros((1, 1))
-            else:
-                selected_true_statistics = jnp.vstack(
-                    [self.STAT[K].true_D_stats[i, :] for i in QUERY_HISTORY[K]]
-                )
+            selected_true_statistics = jnp.vstack(
+                [self.STAT[K].true_D_stats[i, :] for i in QUERY_HISTORY[K]]
+            )
+            # PATCH: every query in history measured again each epoch
+            measurement_sensitivity = (
+                module_sensitivity * np.sqrt(len(QUERY_HISTORY[K])) / self.num_points
+            )
 
             private_statistics = privacy_util.gaussian_mechanism(
                 subkey,
                 selected_true_statistics,
                 query_select_budget=rho_GaussianMech,
-                sensitivity=sensitivity,
+                sensitivity=measurement_sensitivity,
             )
             private_statistics = jnp.asarray(private_statistics)
 
@@ -372,31 +366,15 @@ class RAPpp(BaseMechanism):
             progress_loss_final = progress_fn(D_prime)
             gaussian_error = private_statistics - selected_true_statistics
 
-            # Handle empty query_errors for printing
-            if query_errors.size == 0:
-                max_l1_error = 0.0
-                avg_l1_error = 0.0
-            else:
-                max_l1_error = np.max(query_errors)
-                avg_l1_error = np.linalg.norm(query_errors, ord=1) / query_errors.shape[0]
-
-            # Handle empty gaussian_error for printing
-            if gaussian_error.size == 0:
-                max_gaussian_error = 0.0
-                l2_gaussian_error = 0.0
-            else:
-                max_gaussian_error = float(jnp.max(jnp.abs(gaussian_error)))
-                l2_gaussian_error = float(jnp.linalg.norm(gaussian_error, ord=2))
-
             print_bold(f"==> Epoch {epoch} type=[{K}]:", end=" ")
             print_bold(
-                f"Select Max error={epoch_max_error:.3f}, Max l1_Norm Error ={max_l1_error:.3f}, "
-                f"Ave l1_Norm Error={avg_l1_error:.5f}.",
+                f"Select Max error={epoch_max_error:.3f}, Max l1_Norm Error ={np.max(query_errors):.3f}, "
+                f"Ave l1_Norm Error={np.linalg.norm(query_errors, ord=1) / query_errors.shape[0]:.5f}.",
                 end=" ",
             )
             print_bold(f"l_inf_error={l_inf_error:.4f}.", end=" ")
             print_bold(
-                f"Gau: max={max_gaussian_error:.3f}, l2={l2_gaussian_error:.4f}.",
+                f"Gau: max={jnp.max(jnp.abs(gaussian_error)):.3f}, l2={jnp.linalg.norm(gaussian_error, ord=2):.4f}.",
                 end=" ",
             )
             print_bold(
@@ -409,27 +387,12 @@ class RAPpp(BaseMechanism):
 
         for K in range(self.NUM_STATS):
             sync_statistics_temp = self.STAT[K].compute_all_true_stats(D_prime)
-            true_stats = self.STAT[K].true_D_stats
-            
-            # Handle empty statistics arrays
-            if true_stats.size == 0 or sync_statistics_temp.size == 0:
-                query_errors = np.array([0.0])
-            else:
-                query_errors = np.linalg.norm(
-                    true_stats - sync_statistics_temp, ord=2, axis=1
-                )
-            
-            # Handle empty query_errors
-            if query_errors.size == 0:
-                max_error = 0.0
-                avg_error = 0.0
-            else:
-                max_error = np.max(query_errors)
-                avg_error = np.linalg.norm(query_errors, ord=1) / query_errors.shape[0]
-            
+            query_errors = np.linalg.norm(
+                self.STAT[K].true_D_stats - sync_statistics_temp, ord=2, axis=1
+            )
             print_bold(
-                f"Final Error {K}: Max={max_error:.3f}, "
-                f"Ave={avg_error:.5f}."
+                f"Final Error {K}: Max={np.max(query_errors):.3f}, "
+                f"Ave={np.linalg.norm(query_errors, ord=1) / query_errors.shape[0]:.5f}."
             )
         self.D_prime = D_prime
 

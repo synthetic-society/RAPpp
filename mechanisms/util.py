@@ -29,14 +29,14 @@ def sparsemax(logits):
 
 @jit
 def softmax_project(D, feats_idx):
-    # Use list comprehension for JAX compatibility (generators don't work with jnp.hstack in JIT)
+    # PATCH: a list; jnp.hstack no longer accepts a generator
     parts = [nn.softmax(D[:, q], axis=1) if len(q) > 1 else D[:, q] for q in feats_idx]
     return jnp.hstack(parts)
 
 
 @jit
 def sparsemax_project(D, feats_idx):
-    # Use list comprehension for JAX compatibility (generators don't work with jnp.hstack in JIT)
+    # PATCH: a list; jnp.hstack no longer accepts a generator
     parts = [sparsemax(D[:, q]) if len(q) > 1 else D[:, q] for q in feats_idx]
     return jnp.hstack(parts)
 

@@ -31,6 +31,7 @@ class Transformer:
         continuous_columns=tuple(),
         ordinal_columns=tuple(),
         normalize=False,
+        categories=None,
     ):
         meta = []
 
@@ -39,7 +40,8 @@ class Transformer:
             column = df[index]
 
             if index in categorical_columns:
-                mapper = column.value_counts().index.tolist()
+                # PATCH: take the categories when given, so values absent from the data keep a slot
+                mapper = list(categories[index]) if categories else column.value_counts().index.tolist()
                 meta.append(
                     {
                         "name": index,
@@ -67,12 +69,13 @@ class Transformer:
 
         return meta
 
-    def fit(self, data):
+    def fit(self, data, categories=None):
         self.meta = self.get_metadata(
             data,
             self.categorical_columns,
             self.continuous_columns,
             normalize=self.normalize,
+            categories=categories,
         )
         self.output_dim = 0
         for info in self.meta:
@@ -158,8 +161,7 @@ class Transformer:
                 res.append(col_data)
 
         data_t = pd.DataFrame(np.column_stack(res), columns=column_names)
-        # Note: Categorical columns are already converted to their string values
-        # The previous code incorrectly tried to convert them back to int
+        # PATCH: keep the categories' own type; upstream casts categorical columns to int
         # for id_, info in enumerate(self.meta):
         #     col_name = info["name"]
         #     if info["type"] == CATEGORICAL:

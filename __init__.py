@@ -1,9 +1,9 @@
 """RAP++ (Relaxed Adaptive Projection).
 
 The code under this package is vendored from the reference implementation
-(https://github.com/amazon-science/relaxed-adaptive-projection/) with some corrections: imports
-are now relative and the few edge cases privacyparks suffer from (empty query workloads, tables
-with a single kind of column) protected against. :class:`RAPppModel` is a thin wrapper over RAP++.
+(https://github.com/amazon-science/relaxed-adaptive-projection/, commit acfa716) with relative imports;
+changes to its behaviour are marked PATCH. :class:`RAPppModel` is a thin wrapper that runs it as upstream's
+main.py and run.py do.
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from .dataloading.dataset import Dataset
+from .dataloading.dataloading_util import get_upsampled_dataset_from_relaxed
 from .dataloading.transformer import Transformer
 from .mechanisms.rap_pp import RAPpp, RAPppConfiguration
 from .modules.marginal_queries import MarginalQueryClass
@@ -32,8 +32,8 @@ COL_NUNIQUE_THRESHOLD = 10
 #: 200_000; that is also what makes RAP++ expensive, so we recommend trying a lower value.
 DEFAULT_RANDOM_PROJECTIONS = 200_000
 
-#: Default cap on how many of those projections are calculated in a single batch.
-DEFAULT_MAX_QUERIES = 2_000
+#: Rows of data each batch of halfspace statistics is computed on (upstream main.py: 2000).
+DEFAULT_MAX_ROWS = 2_000
 
 
 def split_column_types(data: pd.DataFrame) -> tuple[list[str], list[str]]:
@@ -64,8 +64,7 @@ def default_configurations(
     Phase one fits low-order marginals over the categorical columns, phase two fits random
     halfspace projections that mix the continuous ones. ``get_dp_select_epochs`` decides how many
     selection rounds each phase gets, and ``get_privacy_budget_weight`` how the zCDP budget is
-    divided between them: proportional to the number of categorical and continuous columns, so a
-    table with no continuous column spends nothing on phase two.
+    divided between them: proportional to the number of categorical and continuous columns.
 
     Setting ``marginal_epochs`` to None reproduces the reference behaviour with one selection round
     per categorical column.
@@ -97,13 +96,13 @@ def default_configurations(
 
 
 class RAPppModel:
-    """Fit RAP++ on a table and sample rows from the relaxed dataset it optimises.
+    """Fit RAP or RAP++ and sample rows from the relaxed dataset it optimises.
 
     RAP++ optimises a fixed-size *relaxed* dataset ``D'`` (continuous columns in [0, 1],
     categorical columns as one-hot features) against noisy answers to two families of queries:
     k-way marginals over the categorical columns, and random halfspace projections over the
-    continuous ones. The mechanism optimises for ``num_generated_points``, not the generated
-    synthetic samples, so asking for more rows than that resamples with replacement.
+    continuous ones. ``sample`` expands each of the ``num_generated_points`` relaxed rows into
+    ``oversample`` hard rows, as upstream's run.py does, and draws the requested count from them.
 
     Privacy
     -------
@@ -115,17 +114,22 @@ class RAPppModel:
         self,
         epsilon: float = 1.0,
         *,
+        algorithm: str = "RAP++",
         k: int = 2,
         seed: int = 0,
         num_generated_points: int = 1000,
         marginal_epochs: int | None = None,
         projection_epochs: int = 50,
         num_random_projections: int = DEFAULT_RANDOM_PROJECTIONS,
-        max_number_queries: int = DEFAULT_MAX_QUERIES,
+        max_number_rows: int = DEFAULT_MAX_ROWS,
+        oversample: int = 40,
         categorical_columns: list[str] | None = None,
         continuous_columns: list[str] | None = None,
         target_columns: list[str] | None = None,
     ) -> None:
+        if algorithm not in ("RAP", "RAP++"):
+            raise ValueError("algorithm must be 'RAP' or 'RAP++'.")
+        self.algorithm = algorithm
         self.epsilon = epsilon
         self.k = k
         self.seed = seed
@@ -133,7 +137,8 @@ class RAPppModel:
         self.marginal_epochs = marginal_epochs
         self.projection_epochs = projection_epochs
         self.num_random_projections = num_random_projections
-        self.max_number_queries = max_number_queries
+        self.max_number_rows = max_number_rows
+        self.oversample = oversample
         self.categorical_columns = categorical_columns
         self.continuous_columns = continuous_columns
         self.target_columns = target_columns
@@ -146,6 +151,7 @@ class RAPppModel:
         self.epsilon = float(kwargs.pop("epsilon", self.epsilon))
         self.seed = int(kwargs.pop("seed", self.seed))
         delta = kwargs.pop("delta", None)
+        categories = kwargs.pop("categories", None)
         if kwargs:
             raise TypeError(f"Unexpected fit arguments: {sorted(kwargs)}")
 
@@ -156,96 +162,54 @@ class RAPppModel:
         unknown = [name for name in targets if name not in categorical]
         if unknown:
             raise ValueError(f"target_columns must be categorical columns, got {unknown}")
-        # Use 'or None' to ensure that RAP++ actually fits continuous columns
+        if not categorical:
+            raise ValueError("RAP++ needs a categorical column: its marginal queries and its targets are categorical.")
+        # without targets, the threshold queries fall back to upstream's binary columns
         targets = targets or None
 
-        transformer = Transformer(categorical, continuous, bin_size=None, normalize=True)
-        transformer.fit(data)
+        # PATCH: with public categories the continuous columns arrive scaled to [0, 1] on public bounds, as
+        # upstream's acs.py scales them on the full state table; otherwise scale them on this sample
+        transformer = Transformer(categorical, continuous, bin_size=None, normalize=categories is None)
+        transformer.fit(data, categories=categories)
         dataset = transformer.transform(data, target=targets)
 
-        points = max(1, min(self.num_generated_points, len(data)))
+        phases = 2 if self.algorithm == "RAP++" else 1
         mechanism = RAPpp(
-            default_configurations(self.marginal_epochs, self.projection_epochs),
+            default_configurations(self.marginal_epochs, self.projection_epochs)[:phases],
             [
                 MarginalQueryClass(K=self.k),
-                RandomFeaturesLinearQueryClass(self.num_random_projections, self.max_number_queries),
-            ],
-            num_generated_points=points,
-            name="RAPpp",
+                RandomFeaturesLinearQueryClass(self.num_random_projections, max_number_rows=self.max_number_rows),
+            ][:phases],
+            num_generated_points=self.num_generated_points,
+            name=self.algorithm,
         )
         log.info(
-            "Fitting RAP++ on %d rows (%d categorical, %d continuous columns) at epsilon=%g, "
+            "Fitting %s on %d rows (%d categorical, %d continuous columns) at epsilon=%g, "
             "optimising %d relaxed rows",
+            self.algorithm,
             len(data),
             len(categorical),
             len(continuous),
             self.epsilon,
-            points,
+            self.num_generated_points,
         )
         mechanism.initialize(dataset, self.seed)
         mechanism.train(epsilon=self.epsilon, seed=self.seed, delta=delta)
 
-        self.run_info = {"delta": mechanism.delta, "cdp_rho": mechanism.rho}
+        self.run_info = {"algorithm": mechanism.algo_name, "delta": mechanism.delta, "cdp_rho": mechanism.rho}
         self._mechanism = mechanism
         self._transformer = transformer
         self._domain = dataset.domain
         return self
 
     def sample(self, count: int) -> pd.DataFrame:
-        """Read ``count`` rows out of the optimised relaxed dataset."""
+        """Expand the relaxed rows ``oversample`` times, as upstream's run.py does, and draw ``count`` rows."""
         if self._mechanism is None or self._transformer is None:
             raise RuntimeError("RAPppModel must be fitted before sampling")
 
         relaxed = np.asarray(self._mechanism.get_dprime())
-        if relaxed is None or relaxed.size == 0:
-            raise RuntimeError("RAP++ produced no relaxed dataset to sample from")
-
-        rng = np.random.default_rng(self.seed)
-        available = relaxed.shape[0]
-        if count != available:
-            indices = rng.choice(available, size=count, replace=count > available)
-            relaxed = relaxed[indices]
-
-        return self._transformer.inverse_transform(
-            self._as_dataset(relaxed, self._transformer, self._domain, rng)
-        )
-
-    @staticmethod
-    def _as_dataset(
-        relaxed: np.ndarray, transformer: Transformer, domain: Any, rng: np.random.Generator
-    ) -> Dataset:
-        """Collapse the relaxed one-hot encodings of categorical columns back to categories.
-
-        ``inverse_transform`` expects one column per original column: a normalised value for a
-        continuous column and a category index for a categorical one. The relaxed dataset instead
-        has one column per continuous column and ``size`` columns per categorical one, so the
-        categorical encodings are read back by *sampling* each row's block.
-        """
-        columns: list[np.ndarray] = []
-        names: list[str] = []
-        offset = 0
-        for info in transformer.meta:
-            names.append(info["name"])
-            if info["type"] == "continuous":
-                columns.append(relaxed[:, offset].astype(np.float64).reshape(-1, 1))
-                offset += 1
-            else:
-                size = info["size"]
-                block = np.clip(relaxed[:, offset : offset + size].astype(np.float64), 0.0, None)
-                totals = block.sum(axis=1, keepdims=True)
-                # A degenerate all-zero row falls back to argmax (arbitrary but valid)
-                probabilities = np.divide(block, totals, out=np.zeros_like(block), where=totals > 0)
-                drawn = (rng.random((block.shape[0], 1)) > probabilities.cumsum(axis=1)).sum(axis=1)
-                drawn = np.where(totals.reshape(-1) > 0, drawn, np.argmax(block, axis=1))
-                columns.append(np.clip(drawn, 0, size - 1).astype(np.int64).reshape(-1, 1))
-                offset += size
-
-        frame = pd.DataFrame(np.hstack(columns), columns=names)
-        for info in transformer.meta:
-            dtype = np.float64 if info["type"] == "continuous" else np.int64
-            frame[info["name"]] = frame[info["name"]].to_numpy(dtype=dtype)
-
-        dataset = Dataset.__new__(Dataset)
-        dataset.domain = domain
-        dataset.df = frame
-        return dataset
+        expanded = get_upsampled_dataset_from_relaxed(relaxed, self._domain, self.oversample, self.seed)
+        # PATCH: upstream releases all n_hat * oversample rows; PrivacyPark asks for a row count
+        rows = np.random.default_rng(self.seed).choice(len(expanded.df), size=count, replace=count > len(expanded.df))
+        expanded.df = expanded.df.iloc[rows].reset_index(drop=True)
+        return self._transformer.inverse_transform(expanded)

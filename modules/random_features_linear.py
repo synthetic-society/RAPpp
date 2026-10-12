@@ -41,20 +41,20 @@ class RandomFeaturesLinear(BaseRandomStatistics):
         self._all_columns = self._cont + self._cat
         oh_dimension = sum(domain.shape)
         self.num_features = len(domain.shape)
-        if self._cont:
-            self._continuous_features_idx = jnp.concatenate([jnp.asarray(self.idx_map[con]) for con in self._cont])
-        else:
-            self._continuous_features_idx = jnp.array([], dtype=jnp.int32)
 
         if conditional_cols is None:
             conditional_cols = [col for col in self._cat if 1 < domain[col] <= 2]
+        # PATCH: say why instead of failing on an empty concatenate or max() below
+        if not self._cont or not conditional_cols:
+            raise ValueError(
+                "RAP++ threshold queries need a continuous column and a categorical target to condition on; "
+                f"got continuous columns {self._cont} and targets {conditional_cols}."
+            )
+        self._continuous_features_idx = jnp.concatenate(
+            [jnp.asarray(self.idx_map[con]) for con in self._cont]
+        )
         self.conditional_cols_len = len(conditional_cols)
-
-        if conditional_cols:
-            max_cat_size = max([len(self.idx_map[c]) for c in conditional_cols])
-        else:
-            max_cat_size = 0
-
+        max_cat_size = max([len(self.idx_map[c]) for c in conditional_cols])
         print(f"conditional_cols={conditional_cols}")
         print(f"max_cat_size={max_cat_size}")
         print(f"oh_dimension={oh_dimension}")
@@ -63,12 +63,12 @@ class RandomFeaturesLinear(BaseRandomStatistics):
         def pad_index(arr, pad_size):
             return jnp.concatenate([arr, -jnp.ones(pad_size - arr.shape[0])])
 
-        conditional_index = [pad_index(jnp.array(self.idx_map[cat]), pad_size=max_cat_size) for cat in conditional_cols]
+        conditional_index = [
+            pad_index(jnp.array(self.idx_map[cat]), pad_size=max_cat_size)
+            for cat in conditional_cols
+        ]
         self.marginal_size = np.zeros(shape=(num_random_projections,))
-        if conditional_index:
-            self._cat_idx_matrix = jnp.vstack(conditional_index).astype(int)
-        else:
-            self._cat_idx_matrix = jnp.array([[]]).astype(int)
+        self._cat_idx_matrix = jnp.vstack(conditional_index).astype(int)
         print(f"self._cat_idx_matrix={self._cat_idx_matrix.shape}")
 
     def get_sensitivity(self):

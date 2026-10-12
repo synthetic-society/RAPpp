@@ -36,60 +36,29 @@ class MarginalStatistics(Statistics):
 
         print(f"num_cols={num_cols}")
         self.domain = domain
-        # Ensure K >= 1 for meaningful marginals
-        self.K = max(1, min(k, len(cols)))
+        targets = domain.targets or []
+        # PATCH: limit K to the number of columns available to each query. Include target columns
+        # only when the query oes not condition on a target.
+        conditional = conditional and bool(targets)
+        features = [col for col in cols if col not in targets] if conditional else cols
+        self.K = min(k, len(features))
         self.max_number_rows = max_number_rows
 
         feature_indices_map = self.domain.get_feature_indices_map()
         queries = []
 
         max_size = 0
-        targets = domain.targets
         print(f"targets={targets}")
-
-        # Handle case when there are no target columns
-        if conditional and (targets is None or len(targets) == 0):
-            # Use unconditional marginals - combine all cols
-            workload = list(itertools.combinations(cols, self.K))
-            conditional = False  # Switch to unconditional mode
-            K_temp = self.K
-        elif conditional:
-            features = [feat for feat in cols if feat not in targets]
-            workload = list(itertools.combinations(features, self.K))
-
+        workload = list(itertools.combinations(features, self.K))
+        if conditional:
             new_workload = []
             for wk in workload:
                 for tar in targets:
                     new_workload.append(wk + (tar,))
             workload = new_workload
-            K_temp = self.K + 1
-        else:
-            workload = list(itertools.combinations(cols, self.K))
-            K_temp = self.K
-
         print(f"workload size = {len(workload)}")
 
-        # Handle case when workload is empty (e.g., K > number of columns)
-        if len(workload) == 0:
-            # Create a single dummy query to avoid empty array issues
-            # Use a single column if available
-            if cols:
-                single_col = cols[0]
-                workload = [(single_col,)]
-                K_temp = 1
-                print(f"workload empty - using fallback K=1 with column {single_col}")
-            else:
-                # No columns at all - create minimal empty structure
-                workload = []
-                K_temp = 1
-                max_size = 0
-                self.marginal_size = np.array([])
-                self.queries = jnp.zeros((1, K_temp, max_size), dtype=int)
-                self.mask_matrix = jnp.zeros((1, max_size), dtype=int)
-                self.workload = []
-                print("no columns available - empty structure created")
-                return
-
+        K_temp = self.K + (1 if conditional else 0)
         self.marginal_size = []
         for marginal in workload:
             positions = []
@@ -99,63 +68,42 @@ class MarginalStatistics(Statistics):
             for tup in itertools.product(*positions):
                 indices.append(tup)
             # K-way Index vector
-            # For each marginal dimension k, extract the k-th position for each index value
             idx = []
             for k in range(K_temp):
                 idx.append(jnp.array([q[k] for q in indices]))
             idx = jnp.array(idx)
-            # Ensure 2D (can be 1D if only 1 value in indices)
-            if len(idx.shape) == 1:
-                idx = idx.reshape(1, -1)
-            # Handle edge case where idx might be empty (no values for this marginal)
-            if idx.shape[0] == 0:
-                idx = jnp.zeros((K_temp, 1), dtype=int)
-            # marginal_size tracks the number of unique values in this marginal (columns of idx)
             self.marginal_size.append(idx.shape[1])
             max_size = max(max_size, idx.shape[1])
             queries.append(idx)
         print(f"marginal max_size = {max_size}")
         self.marginal_size = np.array(self.marginal_size)
 
-        if queries:
-            # Ensure K_temp >= 1 and padding is non-negative
-            K_temp = max(1, K_temp)
-            max_size = max(1, max_size)
+        self.mask_matrix = jnp.array(
+            [
+                jnp.concatenate(
+                    [
+                        jnp.ones((query_idx.shape[1],)),
+                        jnp.zeros((max_size - query_idx.shape[1],)),
+                    ]
+                )
+                for query_idx in queries
+            ]
+        ).astype(int)
+        self.mask_matrix = jnp.vstack(
+            [self.mask_matrix, jnp.zeros((1, max_size), dtype=int)]
+        )
 
-            # Ensure proper shapes for mask_matrix - all must be (max_size,)
-            padded_mask_matrix = []
-            for query_idx in queries:
-                # Truncate or pad to exactly max_size
-                if query_idx.shape[1] >= max_size:
-                    mask = jnp.ones((max_size,), dtype=int)
-                else:
-                    padding_size = max_size - query_idx.shape[1]
-                    mask = jnp.concatenate([
-                        jnp.ones((query_idx.shape[1],), dtype=int),
-                        jnp.zeros((padding_size,), dtype=int),
-                    ])
-                padded_mask_matrix.append(mask)
-            self.mask_matrix = jnp.array(padded_mask_matrix).astype(int)
-            self.mask_matrix = jnp.vstack([self.mask_matrix, jnp.zeros((1, max_size), dtype=int)])
+        queries = jnp.array(
+            [
+                jnp.hstack(
+                    [query_idx, -jnp.ones((K_temp, max_size - query_idx.shape[1]))]
+                )
+                for query_idx in queries
+            ]
+        ).astype(int)
 
-            # Ensure proper shapes for queries - all must be (K_temp, max_size)
-            padded_queries = []
-            for query_idx in queries:
-                # Truncate or pad to exactly (K_temp, max_size)
-                if query_idx.shape[1] >= max_size:
-                    padded_queries.append(query_idx[:, :max_size])
-                else:
-                    padding_size = max_size - query_idx.shape[1]
-                    padding = -jnp.ones((K_temp, padding_size), dtype=int)
-                    padded_queries.append(jnp.hstack([query_idx, padding]))
-            queries = jnp.array(padded_queries).astype(int)
-
-            extra_zeroes = -jnp.ones((1, K_temp, max_size), dtype=int)
-            self.queries = jnp.vstack([queries, extra_zeroes])
-        else:
-            # No queries possible - create empty structure
-            self.mask_matrix = jnp.zeros((1, max_size), dtype=int)
-            self.queries = jnp.zeros((1, K_temp, max_size), dtype=int)
+        extra_zeroes = -jnp.ones((1, K_temp, max_size), dtype=int)
+        self.queries = jnp.vstack([queries, extra_zeroes])
         self.workload = workload
         print(f"self.queries.shape={self.queries.shape}")
 
