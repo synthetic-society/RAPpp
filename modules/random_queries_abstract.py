@@ -1,6 +1,6 @@
 import jax.numpy as jnp
 from jax import random
-from jax import vmap
+from jax import lax
 
 from .base_statistics import Statistics
 
@@ -38,7 +38,9 @@ class BaseRandomStatistics(Statistics):
 
     def get_exact_statistics_fn(self, queries_size):
         """Statistic function for subset of halfspaces."""
-        compute_stats_vmap = vmap(self.compute_stat, in_axes=(None, 0))
+        # PATCH: calculate projections in small batches to reduce peak memory use
+        def compute_projection_sums(data, query_keys):
+            return lax.map(lambda key: self.compute_stat(data, key), query_keys, batch_size=self.max_number_queries)
 
         def compute_statistics_fn(queries_idx: jnp.ndarray, D):
             assert (
@@ -50,24 +52,12 @@ class BaseRandomStatistics(Statistics):
             D = jnp.asarray(D)
             rows = D.shape[0]
 
-            num_D_split = max(2, int(rows / self.max_number_rows + 0.5))
+            num_D_split = max(1, (rows + self.max_number_rows - 1) // self.max_number_rows)
             print(f"num_D_split={num_D_split}")
-            num_query_splits = max(2, int(queries_size / self.max_number_queries + 0.5))
-            sub_keys_splits = jnp.array_split(sub_keys, num_query_splits)
 
             D_splits = jnp.array_split(D, num_D_split)
 
-            stats = jnp.array(
-                [
-                    jnp.concatenate(
-                        [
-                            compute_stats_vmap(D_sub, k_split)
-                            for k_split in sub_keys_splits
-                        ]
-                    )
-                    for D_sub in D_splits
-                ]
-            ).sum(axis=0)
+            stats = jnp.array([compute_projection_sums(D_sub, sub_keys) for D_sub in D_splits]).sum(axis=0)
             stats_normed = stats / D.shape[0]
             extra_zeros = jnp.zeros(shape=(queries_size, stats_normed.shape[1]))
             stats_normed = jnp.where(
@@ -79,7 +69,10 @@ class BaseRandomStatistics(Statistics):
         return compute_statistics_fn
 
     def get_differentiable_statistics_fn(self, queries_size):
-        compute_diff_stats_vmap = vmap(self.compute_diff_stat, in_axes=(None, 0, None))
+        def compute_smooth_projection_sums(data, query_keys, sigmoid_param):
+            return lax.map(
+                lambda key: self.compute_diff_stat(data, key, sigmoid_param), query_keys, batch_size=self.max_number_queries
+            )
 
         def compute_statistics_fn(queries_idx: jnp.ndarray, D, sigmoid_param):
             assert (
@@ -89,12 +82,12 @@ class BaseRandomStatistics(Statistics):
             sub_keys = self.keys[queries_idx]
             D = jnp.asarray(D)
             rows = D.shape[0]
-            num_D_split = max(2, int(rows / self.max_number_rows + 0.5))
+            num_D_split = max(1, (rows + self.max_number_rows - 1) // self.max_number_rows)
             D_splits = jnp.array_split(D, num_D_split)
 
             stats = jnp.array(
                 [
-                    compute_diff_stats_vmap(D_sub, sub_keys, sigmoid_param)
+                    compute_smooth_projection_sums(D_sub, sub_keys, sigmoid_param)
                     for D_sub in D_splits
                 ]
             ).sum(axis=0)

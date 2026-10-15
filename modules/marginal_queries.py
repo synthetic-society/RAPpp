@@ -3,7 +3,7 @@ import itertools
 import jax.numpy as jnp
 import numpy as np
 
-from jax import vmap
+from jax import lax
 
 from ..dataloading.domain import Domain
 from .base_statistics import BaseQueryClass, Statistics
@@ -118,7 +118,9 @@ class MarginalStatistics(Statistics):
         return self.queries.shape[0] - 1
 
     def get_exact_statistics_fn(self, queries_size):
-        compute_stats_vmap = vmap(self.compute_stat, in_axes=(None, 0))
+        # PATCH: calculate one marginal at a time to reduce temporary memory use
+        def compute_marginal_sums(data, query_indices):
+            return lax.map(lambda query_index: self.compute_stat(data, query_index), query_indices)
 
         def compute_statistics_fn(queries_idx: jnp.ndarray, D):
             queries_idx = queries_idx.reshape(-1).astype(int)
@@ -128,9 +130,9 @@ class MarginalStatistics(Statistics):
             D_zeroes = jnp.asarray(D_zeroes)
             rows = D_zeroes.shape[0]
 
-            num_D_split = max(2, int(rows / self.max_number_rows + 0.5))
+            num_D_split = max(1, (rows + self.max_number_rows - 1) // self.max_number_rows)
             D_splits = jnp.array_split(D_zeroes, num_D_split)
-            stats = jnp.array([compute_stats_vmap(D_sub, queries_idx) for D_sub in D_splits]).sum(axis=0)
+            stats = jnp.array([compute_marginal_sums(D_sub, queries_idx) for D_sub in D_splits]).sum(axis=0)
             stats_normed = stats / D.shape[0]
 
             return stats_normed

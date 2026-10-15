@@ -32,7 +32,7 @@ COL_NUNIQUE_THRESHOLD = 10
 #: 200_000; that is also what makes RAP++ expensive, so we recommend trying a lower value.
 DEFAULT_RANDOM_PROJECTIONS = 200_000
 
-#: Rows of data each batch of halfspace statistics is computed on (upstream main.py: 2000).
+#: Rows processed at a time (upstream main.py uses 2000 for projections).
 DEFAULT_MAX_ROWS = 2_000
 
 
@@ -122,6 +122,7 @@ class RAPppModel:
         projection_epochs: int = 50,
         num_random_projections: int = DEFAULT_RANDOM_PROJECTIONS,
         max_number_rows: int = DEFAULT_MAX_ROWS,
+        max_number_queries: int = 256,
         oversample: int = 40,
         categorical_columns: list[str] | None = None,
         continuous_columns: list[str] | None = None,
@@ -129,6 +130,9 @@ class RAPppModel:
     ) -> None:
         if algorithm not in ("RAP", "RAP++"):
             raise ValueError("algorithm must be 'RAP' or 'RAP++'.")
+        for parameter, batch_size in (("max_number_rows", max_number_rows), ("max_number_queries", max_number_queries)):
+            if isinstance(batch_size, bool) or not isinstance(batch_size, (int, np.integer)) or batch_size < 1:
+                raise ValueError(f"{parameter} must be a positive integer.")
         self.algorithm = algorithm
         self.epsilon = epsilon
         self.k = k
@@ -138,6 +142,7 @@ class RAPppModel:
         self.projection_epochs = projection_epochs
         self.num_random_projections = num_random_projections
         self.max_number_rows = max_number_rows
+        self.max_number_queries = max_number_queries
         self.oversample = oversample
         self.categorical_columns = categorical_columns
         self.continuous_columns = continuous_columns
@@ -177,8 +182,12 @@ class RAPppModel:
         mechanism = RAPpp(
             default_configurations(self.marginal_epochs, self.projection_epochs)[:phases],
             [
-                MarginalQueryClass(K=self.k),
-                RandomFeaturesLinearQueryClass(self.num_random_projections, max_number_rows=self.max_number_rows),
+                MarginalQueryClass(K=self.k, max_number_rows=self.max_number_rows),
+                RandomFeaturesLinearQueryClass(
+                    self.num_random_projections,
+                    max_number_rows=self.max_number_rows,
+                    max_number_queries=self.max_number_queries,
+                ),
             ][:phases],
             num_generated_points=self.num_generated_points,
             name=self.algorithm,
@@ -197,6 +206,7 @@ class RAPppModel:
         mechanism.train(epsilon=self.epsilon, seed=self.seed, delta=delta)
 
         self.run_info = {"algorithm": mechanism.algo_name, "delta": mechanism.delta, "cdp_rho": mechanism.rho}
+        self.run_info.update(max_number_rows=self.max_number_rows, max_number_queries=self.max_number_queries)
         self._mechanism = mechanism
         self._transformer = transformer
         self._domain = dataset.domain

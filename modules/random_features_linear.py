@@ -25,6 +25,7 @@ class RandomFeaturesLinearQueryClass(BaseQueryClass):
     def get_statistics(self, domain: Domain, seed=0) -> Statistics:
         temp = RandomFeaturesLinear(domain, self.num_random_projections, seed=seed)
         temp.max_number_rows = self.max_number_rows
+        temp.max_number_queries = self.max_number_queries  # PATCH: pass on the query batch size.
         return temp
 
 
