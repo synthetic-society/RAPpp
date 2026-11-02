@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rappp"
+version = "0.1.0"
+description = "Callable module of RAP++ by Vietri et al."
+readme = "README.md"
+license = "CC-BY-NC-4.0"
+license-files = ["LICENSE"]
+requires-python = ">= 3.12"
+dependencies = [
+    "jax==0.6.2",
+    "numpy",
+    "scipy",
+    "pandas",
+    "tqdm",
+    "fastparquet",
+]
+keywords = ["privacy", "data-generation", "synthetic-data"]
+authors = [
+    {name = "Relaxed Adaptive Projection contributors"},
+]
+maintainers = [
+    {name = "Luc Rocher", email = "luc@rocher.lc"},
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering",
+]
+[project.optional-dependencies]
+cuda12 = ["jax[cuda12]==0.6.2"]
